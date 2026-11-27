@@ -76,3 +76,14 @@ def test_api_metrics():
     data = resp.json()
     assert data["total_messages_analyzed"] >= 1
 
+
+def test_api_accuracy():
+    resp = client.get("/api/v1/accuracy?samples=40")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "measured_metrics" in data
+    assert 0.0 <= data["measured_metrics"]["accuracy"] <= 1.0
+    assert data["dataset_summary"]["total_samples"] == 40
+    assert len(data["template_breakdown"]) > 0
+
+
