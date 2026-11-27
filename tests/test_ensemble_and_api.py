@@ -87,3 +87,13 @@ def test_api_accuracy():
     assert len(data["template_breakdown"]) > 0
 
 
+def test_api_gmail_status():
+    resp = client.get("/api/v1/gmail/status")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "oauth_configured" in data
+    assert "imap_configured" in data
+    assert data["redirect_uri"].endswith("/api/v1/gmail/auth/callback")
+
+
+

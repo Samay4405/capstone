@@ -4,7 +4,7 @@ import time
 import os
 from typing import Dict, Any, List, Optional
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -12,6 +12,8 @@ from pydantic import BaseModel
 from active_verification.config import settings
 from active_verification.models.schemas import EmailMessage, AnalysisResult, DecisionPolicy, IngestionSource
 from active_verification.ingestion.parser import parser
+from active_verification.ingestion.gmail import gmail_ingestion, _persist_env_vars
+from active_verification.ingestion.imap import imap_poller
 from active_verification.ensemble.engine import ensemble_engine
 from active_verification.queue.worker import async_queue
 from active_verification.privacy.redactor import redactor
@@ -110,6 +112,203 @@ def get_metrics():
 @app.get("/api/v1/quarantine")
 def list_quarantine():
     return {"quarantined_messages": QUARANTINE_STORE[-50:]}
+
+
+GMAIL_INBOX_RESULTS: List[Dict[str, Any]] = []
+GMAIL_LAST_SYNC: Optional[str] = None
+
+
+class GmailOAuthConfigRequest(BaseModel):
+    client_id: str
+    client_secret: str
+    refresh_token: Optional[str] = None
+
+
+class GmailImapConfigRequest(BaseModel):
+    email: str
+    app_password: str
+
+
+class GmailSyncRequest(BaseModel):
+    query: str = "in:inbox"
+    max_results: int = 10
+
+
+@app.get("/api/v1/gmail/status")
+def gmail_status(request: Request):
+    base = str(request.base_url).rstrip("/")
+    return {
+        "oauth_configured": gmail_ingestion.is_configured(),
+        "client_configured": gmail_ingestion.has_client_credentials(),
+        "imap_configured": imap_poller.is_configured(),
+        "connected_email": gmail_ingestion.connected_email or (imap_poller.username if imap_poller.is_configured() else None),
+        "redirect_uri": f"{base}/api/v1/gmail/auth/callback",
+        "last_sync": GMAIL_LAST_SYNC,
+        "last_error": gmail_ingestion.last_error,
+        "synced_count": len(GMAIL_INBOX_RESULTS),
+    }
+
+
+@app.post("/api/v1/gmail/configure")
+def configure_gmail_oauth(req: GmailOAuthConfigRequest):
+    if not req.client_id.strip() or not req.client_secret.strip():
+        raise HTTPException(status_code=400, detail="client_id and client_secret are required")
+    gmail_ingestion.configure(
+        client_id=req.client_id,
+        client_secret=req.client_secret,
+        refresh_token=req.refresh_token if req.refresh_token else None,
+        persist=True,
+    )
+    return {
+        "status": "saved",
+        "client_configured": gmail_ingestion.has_client_credentials(),
+        "oauth_configured": gmail_ingestion.is_configured(),
+    }
+
+
+@app.post("/api/v1/gmail/configure-imap")
+def configure_gmail_imap(req: GmailImapConfigRequest):
+    email_addr = req.email.strip()
+    app_pw = req.app_password.replace(" ", "").strip()
+    if not email_addr or not app_pw:
+        raise HTTPException(status_code=400, detail="Gmail address and App Password are required")
+
+    imap_poller.server = "imap.gmail.com"
+    imap_poller.port = 993
+    imap_poller.username = email_addr
+    imap_poller.password = app_pw
+    imap_poller.use_ssl = True
+    imap_poller.mailbox = "INBOX"
+
+    settings.IMAP_SERVER = "imap.gmail.com"
+    settings.IMAP_PORT = 993
+    settings.IMAP_USERNAME = email_addr
+    settings.IMAP_PASSWORD = app_pw
+    settings.IMAP_USE_SSL = True
+
+    _persist_env_vars({
+        "IMAP_SERVER": "imap.gmail.com",
+        "IMAP_PORT": "993",
+        "IMAP_USERNAME": email_addr,
+        "IMAP_PASSWORD": app_pw,
+        "IMAP_USE_SSL": "true",
+    })
+    return {"status": "saved", "imap_configured": True, "connected_email": email_addr}
+
+
+@app.get("/api/v1/gmail/auth/url")
+def get_gmail_auth_url(request: Request):
+    if not gmail_ingestion.has_client_credentials():
+        raise HTTPException(status_code=400, detail="Save GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET first.")
+    base = str(request.base_url).rstrip("/")
+    redirect_uri = f"{base}/api/v1/gmail/auth/callback"
+    return {"auth_url": gmail_ingestion.get_authorization_url(redirect_uri), "redirect_uri": redirect_uri}
+
+
+@app.get("/api/v1/gmail/auth/callback", response_class=HTMLResponse)
+def gmail_auth_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None):
+    if error:
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;background:#070b14;color:#f87171;padding:40px;'>"
+            f"<h2>Google OAuth Cancelled or Failed</h2><p>{error}</p>"
+            f"<p><a href='/' style='color:#60a5fa;'>Return to Dashboard</a></p></body></html>",
+            status_code=400,
+        )
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing OAuth authorization code")
+
+    base = str(request.base_url).rstrip("/")
+    redirect_uri = f"{base}/api/v1/gmail/auth/callback"
+    try:
+        gmail_ingestion.exchange_code_for_token(code=code, redirect_uri=redirect_uri)
+        return HTMLResponse(
+            "<html><head><meta http-equiv='refresh' content='1;url=/?tab=gmail'></head>"
+            "<body style='font-family:sans-serif;background:#070b14;color:#34d399;padding:40px;'>"
+            "<h2>✅ Gmail Connected Successfully!</h2>"
+            "<p>Refresh token saved to <code>.env</code>. Redirecting back to dashboard...</p>"
+            "<p><a href='/?tab=gmail' style='color:#60a5fa;'>Click here if not redirected</a></p>"
+            "</body></html>"
+        )
+    except Exception as e:
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;background:#070b14;color:#f87171;padding:40px;'>"
+            f"<h2>OAuth Token Exchange Failed</h2><p>{e}</p>"
+            f"<p><a href='/?tab=gmail' style='color:#60a5fa;'>Return to Dashboard</a></p></body></html>",
+            status_code=500,
+        )
+
+
+def _extract_gmail_category(email: EmailMessage, query: str = "") -> str:
+    labels = {lbl.strip().upper() for lbl in (email.gmail_labels or []) if lbl.strip()}
+    if "SPAM" in labels or "in:spam" in query.lower():
+        return "Spam"
+    if "CATEGORY_PROMOTIONS" in labels or "category:promotions" in query.lower():
+        return "Promotions"
+    if "CATEGORY_SOCIAL" in labels or "category:social" in query.lower():
+        return "Social"
+    if "CATEGORY_UPDATES" in labels or "category:updates" in query.lower():
+        return "Updates"
+    if "CATEGORY_FORUMS" in labels or "category:forums" in query.lower():
+        return "Forums"
+    if "CATEGORY_PERSONAL" in labels or "category:primary" in query.lower():
+        return "Primary"
+    return "Inbox"
+
+
+@app.post("/api/v1/gmail/sync")
+def sync_gmail_inbox(req: GmailSyncRequest):
+    global GMAIL_LAST_SYNC
+    from datetime import datetime, timezone
+
+    max_n = max(1, min(req.max_results, 100))
+    if gmail_ingestion.is_configured():
+        emails = gmail_ingestion.fetch_recent_messages(query=req.query, max_results=max_n)
+        mode = "gmail_oauth_api"
+        if gmail_ingestion.last_error:
+            raise HTTPException(status_code=502, detail=f"Gmail API error: {gmail_ingestion.last_error}")
+    elif imap_poller.is_configured():
+        emails = imap_poller.fetch_unseen_messages(max_messages=max_n)
+        mode = "gmail_imap"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Gmail is not configured yet. Connect via Google OAuth 2.0 or Gmail App Password (IMAP).",
+        )
+
+    analyzed_items: List[Dict[str, Any]] = []
+    for email in emails:
+        res = ensemble_engine.analyze_message(email)
+        _record_metrics(res)
+        analyzed_items.append({
+            "message_id": email.id,
+            "subject": email.headers.subject,
+            "from_name": email.headers.from_name,
+            "from_address": email.headers.from_address,
+            "date": email.headers.date,
+            "gmail_category": _extract_gmail_category(email, req.query),
+            "analysis": res.model_dump(),
+        })
+
+    GMAIL_INBOX_RESULTS.clear()
+    GMAIL_INBOX_RESULTS.extend(analyzed_items)
+    GMAIL_LAST_SYNC = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    return {
+        "mode": mode,
+        "connected_email": gmail_ingestion.connected_email or imap_poller.username,
+        "last_sync": GMAIL_LAST_SYNC,
+        "fetched_count": len(analyzed_items),
+        "messages": analyzed_items,
+    }
+
+
+@app.get("/api/v1/gmail/inbox")
+def get_gmail_inbox():
+    return {
+        "last_sync": GMAIL_LAST_SYNC,
+        "connected_email": gmail_ingestion.connected_email or (imap_poller.username if imap_poller.is_configured() else None),
+        "messages": GMAIL_INBOX_RESULTS,
+    }
 
 
 _ACCURACY_CACHE: Dict[int, Dict[str, Any]] = {}
@@ -1000,6 +1199,7 @@ def index_dashboard():
 
   <div class="nav-tabs">
     <button class="nav-tab active" id="tabSocBtn" onclick="switchTab('soc')">🛡️ Threat Analyzer (SOC)</button>
+    <button class="nav-tab" id="tabGmailBtn" onclick="switchTab('gmail')">📧 Gmail Live Inbox</button>
     <button class="nav-tab" id="tabAccBtn" onclick="switchTab('accuracy')">📊 Model Accuracy &amp; Training Data</button>
   </div>
 
@@ -1075,6 +1275,9 @@ def index_dashboard():
 
   <!-- MODEL ACCURACY & TRAINING DATA VIEW -->
   <div class="accuracy-container" id="accuracyView"></div>
+
+  <!-- GMAIL LIVE INBOX VIEW -->
+  <div class="accuracy-container" id="gmailView"></div>
 
   <script>
     const SAMPLES = {
@@ -1534,23 +1737,300 @@ Content-Type: text/html; charset=utf-8
     function switchTab(tab) {
       const socView = document.getElementById('socView');
       const accView = document.getElementById('accuracyView');
+      const gmailView = document.getElementById('gmailView');
       const socBtn = document.getElementById('tabSocBtn');
       const accBtn = document.getElementById('tabAccBtn');
+      const gmailBtn = document.getElementById('tabGmailBtn');
+
+      socView.style.display = 'none';
+      accView.style.display = 'none';
+      gmailView.style.display = 'none';
+      socBtn.classList.remove('active');
+      accBtn.classList.remove('active');
+      gmailBtn.classList.remove('active');
 
       if (tab === 'accuracy') {
-        socView.style.display = 'none';
         accView.style.display = 'flex';
-        socBtn.classList.remove('active');
         accBtn.classList.add('active');
         if (!window._accLoaded) {
           loadAccuracyReport(false);
         }
+      } else if (tab === 'gmail') {
+        gmailView.style.display = 'flex';
+        gmailBtn.classList.add('active');
+        loadGmailView();
       } else {
-        accView.style.display = 'none';
         socView.style.display = 'grid';
-        accBtn.classList.remove('active');
         socBtn.classList.add('active');
       }
+    }
+
+    async function loadGmailView() {
+      const container = document.getElementById('gmailView');
+      try {
+        const [statusResp, inboxResp] = await Promise.all([
+          fetch('/api/v1/gmail/status'),
+          fetch('/api/v1/gmail/inbox')
+        ]);
+        const st = await statusResp.json();
+        const inbox = await inboxResp.json();
+        window._gmailMessages = inbox.messages || [];
+
+        const isConnected = st.oauth_configured || st.imap_configured;
+        const statusBadge = isConnected
+          ? `<span class="tag-pill tag-ok">✅ Connected: ${st.connected_email || 'Gmail Account'} (${st.oauth_configured ? 'OAuth 2.0' : 'IMAP'})</span>`
+          : `<span class="tag-pill tag-warn">⚠️ Not Connected</span>`;
+
+        const rowsHtml = (window._gmailMessages || []).map((item, idx) => {
+          const r = item.analysis;
+          const dec = (r.decision || 'allow').toUpperCase();
+          const pillCls = dec === 'QUARANTINE' ? 'tag-bad' : (dec === 'WARN' ? 'tag-warn' : 'tag-ok');
+          const catLabel = item.gmail_category || 'Inbox';
+          const catCls = catLabel === 'Spam' ? 'tag-bad' : (catLabel === 'Promotions' ? 'tag-warn' : 'tag-info');
+          return `
+            <tr>
+              <td style="font-size:12px;"><strong>${item.from_name || ''}</strong><br><span style="color:var(--text-muted); font-family:'JetBrains Mono',monospace; font-size:11px;">${item.from_address}</span></td>
+              <td style="max-width:340px;">${item.subject || '(No Subject)'}</td>
+              <td><span class="tag-pill ${catCls}">${catLabel}</span></td>
+              <td><span class="tag-pill ${pillCls}">${dec}</span></td>
+              <td style="font-family:'JetBrains Mono',monospace;">${(r.calibrated_score * 100).toFixed(1)}%</td>
+              <td>${r.fast_path_used ? '⚡ Fast' : '🔬 Deep'}</td>
+              <td><button class="btn-refresh" onclick="inspectGmailMessage(${idx})">🔍 Inspect</button></td>
+            </tr>
+          `;
+        }).join("");
+
+        const activeQ = window._gmailQuery || 'in:inbox';
+        const gmailCats = [
+          { q: 'in:inbox', label: '📬 All Inbox' },
+          { q: 'category:primary', label: '📥 Primary' },
+          { q: 'category:promotions', label: '🏷️ Promotions' },
+          { q: 'category:social', label: '👥 Social' },
+          { q: 'category:updates', label: '🔔 Updates' },
+          { q: 'category:forums', label: '💬 Forums' },
+          { q: 'in:spam', label: '🚫 Spam' },
+          { q: 'is:unread', label: '✉️ Unread' }
+        ];
+        const catTabsHtml = gmailCats.map(c => `
+          <button class="threat-pill ${activeQ === c.q ? 'active' : ''}" onclick="selectGmailCategory('${c.q}', ${isConnected})">${c.label}</button>
+        `).join("");
+
+        container.innerHTML = `
+          <div class="panel" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+            <div>
+              <div class="panel-title">📧 Gmail Live Inbox Integration (Read-Only Defense)</div>
+              <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">
+                Fetch live emails from your Gmail inbox and run them through the 6-signal phishing defense pipeline.
+              </div>
+            </div>
+            <div>${statusBadge}</div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <div class="panel-title">🔐 Option A: Google OAuth 2.0 (Recommended)</div>
+                <span class="panel-badge">gmail.readonly</span>
+              </div>
+              <p style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+                Add this Authorized Redirect URI in Google Cloud Console:<br>
+                <code style="color:var(--cyan); font-size:11px;">${st.redirect_uri}</code>
+              </p>
+              <label class="editor-label">Google OAuth Client ID</label>
+              <input id="gmailClientId" type="text" placeholder="xxxx.apps.googleusercontent.com" style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+              <label class="editor-label">Google OAuth Client Secret</label>
+              <input id="gmailClientSecret" type="password" placeholder="GOCSPX-..." style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+              <label class="editor-label">Refresh Token (optional — auto-filled if you click Authorize)</label>
+              <input id="gmailRefreshToken" type="password" placeholder="1//0g..." style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+              <div style="display:flex; gap:10px; margin-top:14px;">
+                <button class="btn-refresh" style="padding:9px 14px;" onclick="saveAndAuthorizeGmail()">🔗 Save &amp; Sign In with Google</button>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div class="panel-title">🔑 Option B: Gmail App Password (IMAP)</div>
+                <span class="panel-badge">imap.gmail.com:993</span>
+              </div>
+              <p style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+                No Google Cloud project needed. Generate a 16-character App Password in Google Account &rarr; Security &rarr; 2-Step Verification &rarr; App passwords.
+              </p>
+              <label class="editor-label">Gmail Address</label>
+              <input id="imapEmail" type="email" placeholder="yourname@gmail.com" style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+              <label class="editor-label">16-Character Google App Password</label>
+              <input id="imapPassword" type="password" placeholder="abcd efgh ijkl mnop" style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+              <div style="display:flex; gap:10px; margin-top:14px;">
+                <button class="btn-refresh" style="padding:9px 14px;" onclick="connectGmailImap()">💾 Connect via App Password</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div class="panel-title">📥 Sync &amp; Scan Live Gmail Messages</div>
+              <span class="panel-badge">${st.last_sync ? 'Last Sync: ' + st.last_sync : 'Not synced yet'}</span>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px;">
+              ${catTabsHtml}
+            </div>
+            <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:16px;">
+              <select id="gmailQuery" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+                <option value="in:inbox" ${activeQ === 'in:inbox' ? 'selected' : ''}>All Inbox (in:inbox)</option>
+                <option value="category:primary" ${activeQ === 'category:primary' ? 'selected' : ''}>Primary (category:primary)</option>
+                <option value="category:promotions" ${activeQ === 'category:promotions' ? 'selected' : ''}>Promotions (category:promotions)</option>
+                <option value="category:social" ${activeQ === 'category:social' ? 'selected' : ''}>Social (category:social)</option>
+                <option value="category:updates" ${activeQ === 'category:updates' ? 'selected' : ''}>Updates (category:updates)</option>
+                <option value="category:forums" ${activeQ === 'category:forums' ? 'selected' : ''}>Forums (category:forums)</option>
+                <option value="in:spam" ${activeQ === 'in:spam' ? 'selected' : ''}>Spam Folder (in:spam)</option>
+                <option value="is:unread" ${activeQ === 'is:unread' ? 'selected' : ''}>Unread Only (is:unread)</option>
+                <option value="newer_than:7d" ${activeQ === 'newer_than:7d' ? 'selected' : ''}>Last 7 Days (newer_than:7d)</option>
+              </select>
+              <select id="gmailMaxResults" onchange="toggleCustomLimit()" style="padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px;">
+                <option value="5" ${window._gmailMaxResults === '5' ? 'selected' : ''}>Latest 5 emails</option>
+                <option value="10" ${!window._gmailMaxResults || window._gmailMaxResults === '10' ? 'selected' : ''}>Latest 10 emails</option>
+                <option value="20" ${window._gmailMaxResults === '20' ? 'selected' : ''}>Latest 20 emails</option>
+                <option value="50" ${window._gmailMaxResults === '50' ? 'selected' : ''}>Latest 50 emails</option>
+                <option value="100" ${window._gmailMaxResults === '100' ? 'selected' : ''}>Latest 100 emails</option>
+                <option value="custom" ${window._gmailMaxResults === 'custom' ? 'selected' : ''}>Custom limit...</option>
+              </select>
+              <input id="gmailCustomLimit" type="number" min="1" max="100" value="${window._gmailCustomLimit || 25}" placeholder="1-100" style="width:90px; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#080d1a; color:#fff; font-size:12px; display:${window._gmailMaxResults === 'custom' ? 'inline-block' : 'none'};">
+              <button class="btn-analyze" style="width:auto; margin-top:0; padding:9px 18px; font-size:13px;" onclick="syncGmailInbox()" id="btnSyncGmail">
+                🔄 Fetch &amp; Scan Gmail Inbox
+              </button>
+            </div>
+
+            <table class="data-table">
+              <thead><tr><th>Sender</th><th>Subject</th><th>Category</th><th>Decision</th><th>Risk Score</th><th>Path</th><th>Forensics</th></tr></thead>
+              <tbody>
+                ${rowsHtml || '<tr><td colspan="7" style="text-align:center; color:var(--text-dim); padding:24px;">No Gmail messages scanned yet. Connect your account above, pick a Gmail category, and click Fetch &amp; Scan.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        `;
+      } catch (err) {
+        container.innerHTML = `<div class="panel" style="color:var(--danger);">Failed to load Gmail view: ${err}</div>`;
+      }
+    }
+
+    async function saveAndAuthorizeGmail() {
+      const client_id = document.getElementById('gmailClientId').value.trim();
+      const client_secret = document.getElementById('gmailClientSecret').value.trim();
+      const refresh_token = document.getElementById('gmailRefreshToken').value.trim();
+      if (!client_id || !client_secret) {
+        alert("Please enter both Google OAuth Client ID and Client Secret.");
+        return;
+      }
+      const saveResp = await fetch('/api/v1/gmail/configure', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ client_id, client_secret, refresh_token: refresh_token || null })
+      });
+      if (!saveResp.ok) {
+        const err = await saveResp.json();
+        alert("Failed to save credentials: " + (err.detail || saveResp.status));
+        return;
+      }
+      if (refresh_token) {
+        loadGmailView();
+        return;
+      }
+      const urlResp = await fetch('/api/v1/gmail/auth/url');
+      const urlData = await urlResp.json();
+      if (urlData.auth_url) {
+        window.location.href = urlData.auth_url;
+      }
+    }
+
+    async function connectGmailImap() {
+      const email = document.getElementById('imapEmail').value.trim();
+      const app_password = document.getElementById('imapPassword').value.trim();
+      if (!email || !app_password) {
+        alert("Please enter both Gmail address and 16-character App Password.");
+        return;
+      }
+      const resp = await fetch('/api/v1/gmail/configure-imap', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ email, app_password })
+      });
+      if (resp.ok) {
+        loadGmailView();
+      } else {
+        const err = await resp.json();
+        alert("Error: " + (err.detail || resp.status));
+      }
+    }
+
+    function toggleCustomLimit() {
+      const sel = document.getElementById('gmailMaxResults');
+      const customInput = document.getElementById('gmailCustomLimit');
+      if (!sel || !customInput) return;
+      window._gmailMaxResults = sel.value;
+      customInput.style.display = sel.value === 'custom' ? 'inline-block' : 'none';
+    }
+
+    function selectGmailCategory(q, isConnected) {
+      window._gmailQuery = q;
+      const sel = document.getElementById('gmailQuery');
+      if (sel) sel.value = q;
+      if (isConnected) {
+        syncGmailInbox();
+      } else {
+        loadGmailView();
+      }
+    }
+
+    async function syncGmailInbox() {
+      const btn = document.getElementById('btnSyncGmail');
+      const query = document.getElementById('gmailQuery').value;
+      window._gmailQuery = query;
+      const limitSel = document.getElementById('gmailMaxResults').value;
+      window._gmailMaxResults = limitSel;
+      let max_results = 10;
+      if (limitSel === 'custom') {
+        const customVal = parseInt(document.getElementById('gmailCustomLimit').value, 10);
+        if (isNaN(customVal) || customVal < 1 || customVal > 100) {
+          alert("Please enter a custom email limit between 1 and 100.");
+          return;
+        }
+        window._gmailCustomLimit = customVal;
+        max_results = customVal;
+      } else {
+        max_results = parseInt(limitSel, 10);
+      }
+      btn.innerText = "⚙️ Fetching & Analyzing...";
+      btn.disabled = true;
+      try {
+        const resp = await fetch('/api/v1/gmail/sync', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ query, max_results })
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          alert(data.detail || "Gmail sync failed.");
+        } else {
+          fetchTelemetry();
+          loadGmailView();
+        }
+      } catch (err) {
+        alert("Sync error: " + err);
+      } finally {
+        btn.innerText = "🔄 Fetch & Scan Gmail Inbox";
+        btn.disabled = false;
+      }
+    }
+
+    function inspectGmailMessage(idx) {
+      const item = (window._gmailMessages || [])[idx];
+      if (!item) return;
+      switchTab('soc');
+      renderResult(item.analysis);
+    }
+
+    // Open ?tab=gmail automatically after OAuth callback redirect
+    if (new URLSearchParams(window.location.search).get('tab') === 'gmail') {
+      switchTab('gmail');
     }
 
     async function loadAccuracyReport(refresh = false) {

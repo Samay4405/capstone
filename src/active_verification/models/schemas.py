@@ -104,6 +104,7 @@ class EmailMessage(BaseModel):
     attachments: List[EmailAttachment] = Field(default_factory=list)
     raw_size_bytes: int = 0
     received_at: Optional[str] = None
+    gmail_labels: List[str] = Field(default_factory=list)
 
 
 class SignalScore(BaseModel):
