@@ -1,0 +1,16 @@
+beautifulsoup4
+lxml
+pandas
+pyarrow
+scikit-learn
+joblib
+dnspython        # DNS/SPF/DMARC lookups (online evidence)
+python-whois     # domain age (online evidence)
+requests         # URLhaus / VirusTotal (online evidence)
+openai           # Groq / OpenAI / OpenRouter / Ollama (OpenAI-compatible)
+anthropic        # optional LLM provider
+google-genai     # optional LLM provider
+fastapi
+uvicorn
+httpx            # FastAPI TestClient
+pytest
