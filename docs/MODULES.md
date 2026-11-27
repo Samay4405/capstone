@@ -1,0 +1,13 @@
+# Part B outline: Investigate module (Mrinmayee) - mapped to the report format
+- **Problem statement / Module title:** Debate-structured OSINT investigation of suspected phishing sender identity.
+- **Objectives (individual perspective):** (1) evidence tools for email authentication, impersonation and link analysis; (2) prosecution/defense/judge debate with grounded citations; (3) integrate all stages via one contract; (4) curate the multi-source dataset.
+- **Scope:** email (headers + body + links); online OSINT (DNS, WHOIS, VirusTotal, URLhaus, blocklists) optional; website content analysis is out of scope for Investigate.
+- **Hardware & software requirements:** Python 3.10+, no GPU for Investigate; dnspython, python-whois, requests, openai-compatible client (Groq free tier / Ollama), FastAPI, Docker.
+- **Module interfaces:** `DebateInvestigator.investigate(ParsedEmail, float|None) -> StageResult`; tool contract `(ParsedEmail, ToolContext) -> list[Evidence]`.
+- **Module dependencies:** consumes Detect score (optional); produces verdict gating Unmask; evidence trail consumed by Explain.
+- **Module design:** extract -> offline tools -> online tools (injectable clients) -> aggregator (ids, risk) -> agents -> judge.
+- **Module implementation:** see `src/av/investigate/`; weights in `knowledge.py`.
+- **Testing strategy:** 52 unit/integration tests (`docs/TEST_TABLE.md`); offline evaluation on real corpora (`docs/EVAL_INVESTIGATE.txt`); mocked DNS/WHOIS/intel clients.
+- **Module deployment:** FastAPI `POST /analyze`, Docker image (`Dockerfile`).
+- **Security (IET requirement):** no network calls unless `--online`; API keys via environment only; Unmask restricted to sandbox; abstention never counted as evidence.
+- **Risk management (IET requirement):** weights are untuned priors (High); legit corpus lacks auth headers (High); LLM judge hallucination (Medium, mitigated by citation validation); API rate limits (Low, offline fallback).

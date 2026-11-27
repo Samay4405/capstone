@@ -1,0 +1,37 @@
+phishing n=481  legit n=1500
+
+## Verdict rates (offline evidence only)
+all tools     phishing: phishing 0.40, uncertain 0.50, legitimate 0.10 | legit: phishing 0.01, uncertain 0.96, legitimate 0.03
+headers only  phishing: phishing 0.03, uncertain 0.43, legitimate 0.54 | legit: phishing 0.00, uncertain 1.00, legitimate 0.00
+lexical only  phishing: phishing 0.49, uncertain 0.50, legitimate 0.00 | legit: phishing 0.00, uncertain 0.97, legitimate 0.03
+
+## Signal prevalence (share of messages where the signal fired)
+| signal | phishing 2025 | legit (2002) |
+|---|---|---|
+| links_differ_from_sender | 0.86 | 0.71 |
+| spf_pass | 0.78 | 0.00 |
+| dkim_pass | 0.77 | 0.00 |
+| dkim_aligned | 0.63 | 0.00 |
+| dmarc_pass | 0.61 | 0.00 |
+| link_personalized | 0.60 | 0.00 |
+| impersonates_recipient_domain | 0.44 | 0.01 |
+| dmarc_none | 0.36 | 0.00 |
+| link_insecure_http | 0.29 | 0.77 |
+| dkim_none | 0.21 | 0.00 |
+| link_free_hosting | 0.15 | 0.00 |
+| spf_none | 0.10 | 0.00 |
+| returnpath_mismatch | 0.10 | 0.69 |
+| spf_softfail | 0.09 | 0.00 |
+| brand_display_mismatch | 0.07 | 0.00 |
+| replyto_mismatch | 0.06 | 0.19 |
+| attachment_html | 0.04 | 0.00 |
+| spf_fail | 0.04 | 0.00 |
+| link_text_href_mismatch | 0.03 | 0.00 |
+| dmarc_fail | 0.03 | 0.00 |
+| dkim_fail | 0.03 | 0.00 |
+| link_shortener | 0.02 | 0.00 |
+| empty_from_domain | 0.01 | 0.00 |
+| links_match_sender | 0.01 | 0.03 |
+| brand_domain_lookalike | 0.00 | 0.00 |
+
+judge sources on 50 phishing: {'rules': 50}
